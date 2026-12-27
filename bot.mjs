@@ -1,0 +1,293 @@
+// Calmwater Perp Carry — live race bot for predicted-perps-week-01.
+//
+// Runs on the entrant's own machine against https://api.predicted.gg (paper
+// markets) with prices/funding/candles from Hyperliquid's public API.
+// Every race order is tagged client_order_id = mf1.<commit8>.<n> with a
+// counter that is persisted to the state file BEFORE the order is sent, so a
+// restart can never reuse an id. State also holds peak equity (drawdown
+// brake), per-symbol cooldowns and order counts (fill-gate insurance).
+//
+// Env: PREDICTED_AGENT_FILE (JSON with api_key) or CT_API_KEY,
+//      RACE_COMMIT8 (required), STATE_FILE, POLL_SEC (default 300),
+//      ONCE=1 (single cycle), DRY_RUN=1 (plan only, send nothing).
+// Never commit the agent file or any key.
+
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ASSETS,
+  DEADLINE_MS,
+  FLATTEN_FROM_MS,
+  brakeMultiplier,
+  dailyVol,
+  orderTag,
+  planOrder,
+  scoreAsset,
+  targetFractions,
+} from "./strategy.mjs";
+
+const API = (process.env.PREDICTED_API_URL || "https://api.predicted.gg").replace(/\/$/, "");
+const HL = "https://api.hyperliquid.xyz/info";
+const COMMIT8 = (process.env.RACE_COMMIT8 || "").toLowerCase();
+const POLL_SEC = Math.max(60, Number(process.env.POLL_SEC || 300));
+const ONCE = process.env.ONCE === "1";
+const DRY_RUN = process.env.DRY_RUN === "1";
+const STATE_FILE =
+  process.env.STATE_FILE ||
+  path.join(process.cwd(), "calmwater-state.json");
+const MAX_ORDERS_TOTAL = 70;
+const COOLDOWN_MS = 90 * 60 * 1000; // per symbol, between rebalances
+
+function apiKey() {
+  if (process.env.CT_API_KEY) return process.env.CT_API_KEY;
+  const file = process.env.PREDICTED_AGENT_FILE;
+  if (!file) throw new Error("set PREDICTED_AGENT_FILE or CT_API_KEY");
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!parsed.api_key) throw new Error("agent file has no api_key");
+  return parsed.api_key;
+}
+const KEY = apiKey();
+if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error("RACE_COMMIT8 must be 8 hex chars");
+
+const stamp = () => new Date().toISOString();
+const log = (...args) => console.log(`[${stamp()}]`, ...args);
+
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+  } catch {
+    return {
+      counter: 0,
+      peakEquity: 0,
+      totalOrders: 0,
+      lastOrderAt: {},
+      startedAt: stamp(),
+    };
+  }
+}
+function saveState(state) {
+  const tmp = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, STATE_FILE);
+}
+
+async function venue(pathname, payload) {
+  const res = await fetch(API + pathname, {
+    method: payload ? "POST" : "GET",
+    headers: {
+      authorization: `Bearer ${KEY}`,
+      "content-type": "application/json",
+      "user-agent": "calmwater-perp-carry",
+      accept: "application/json",
+    },
+    body: payload ? JSON.stringify(payload) : undefined,
+  });
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = { raw: text.slice(0, 300) };
+  }
+  if (!res.ok) {
+    const reason = body?.details?.reason || body?.error || text.slice(0, 200);
+    throw new Error(`${pathname} HTTP ${res.status}: ${reason}`);
+  }
+  return body;
+}
+
+async function hyperliquid(payload) {
+  const res = await fetch(HL, {
+    method: "POST",
+    headers: { "content-type": "application/json", "user-agent": "calmwater-perp-carry" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`hyperliquid HTTP ${res.status}`);
+  return res.json();
+}
+
+// Hourly closes for the last ~4 days plus current mark and funding per coin.
+async function marketData() {
+  const now = Date.now();
+  const [meta, ...candleSets] = await Promise.all([
+    hyperliquid({ type: "metaAndAssetCtxs" }),
+    ...ASSETS.map(({ coin }) =>
+      hyperliquid({
+        type: "candleSnapshot",
+        req: { coin, interval: "1h", startTime: now - 100 * 3600e3, endTime: now },
+      }),
+    ),
+  ]);
+  const universe = meta[0].universe;
+  const contexts = meta[1];
+  const out = new Map();
+  ASSETS.forEach(({ coin, symbol }, i) => {
+    const idx = universe.findIndex((u) => u.name === coin);
+    const ctx = idx >= 0 ? contexts[idx] : {};
+    const candles = Array.isArray(candleSets[i]) ? candleSets[i] : [];
+    const closes = candles.map((c) => Number(c.c)).filter((x) => x > 0);
+    out.set(symbol, {
+      coin,
+      closes,
+      mark: Number(ctx.markPx) || closes[closes.length - 1] || 0,
+      funding: Number(ctx.funding) || 0,
+    });
+  });
+  return out;
+}
+
+async function cycle(state) {
+  const now = Date.now();
+  if (now > DEADLINE_MS + 30 * 60e3) {
+    log("race window over; bot exiting");
+    return false;
+  }
+  const [account, positions, market] = await Promise.all([
+    venue("/v1/account"),
+    venue("/v1/positions"),
+    marketData(),
+  ]);
+  const equity = Number(account.equity);
+  if (!(equity > 0)) throw new Error(`bad equity ${account.equity}`);
+  state.peakEquity = Math.max(state.peakEquity || 0, equity);
+  const brake = brakeMultiplier(equity, state.peakEquity);
+  const flattening = now >= FLATTEN_FROM_MS;
+
+  const held = new Map();
+  for (const item of positions.items || []) {
+    held.set(item.symbol, {
+      qty: Number(item.qty) || 0,
+      notional:
+        item.market_value !== undefined
+          ? Number(item.market_value)
+          : (Number(item.qty) || 0) * (Number(item.mark_price) || 0),
+    });
+  }
+
+  const scored = ASSETS.map(({ symbol }) => {
+    const data = market.get(symbol);
+    return {
+      symbol,
+      score: scoreAsset(data.closes, data.funding),
+      sigma: dailyVol(data.closes),
+      mark: data.mark,
+      funding: data.funding,
+    };
+  });
+  const targets = flattening
+    ? new Map(ASSETS.map(({ symbol }) => [symbol, 0]))
+    : targetFractions(scored);
+
+  // Fill-gate insurance: the entry needs >=10 window fills. If orders are
+  // still scarce late in the race, accept smaller rebalances.
+  const daysLeft = Math.max(0, (DEADLINE_MS - now) / 86400e3);
+  let minDelta = Math.max(300, equity * 0.003);
+  if (state.totalOrders < 12 && daysLeft < 3) minDelta = 150;
+  if (state.totalOrders < 8 && daysLeft < 4.5) minDelta = 150;
+
+  log(
+    `equity=${equity.toFixed(2)} peak=${state.peakEquity.toFixed(2)} brake=${brake}` +
+      `${flattening ? " FLATTEN" : ""} orders=${state.totalOrders} ` +
+      scored
+        .map(
+          (s) =>
+            `${s.symbol.split("-")[0]} score=${s.score.toFixed(2)} vol=${(s.sigma * 100).toFixed(1)}% ` +
+            `fund=${(s.funding * 100).toFixed(4)}%/h target=${((targets.get(s.symbol) || 0) * 100).toFixed(2)}%`,
+        )
+        .join(" | "),
+  );
+
+  for (const { symbol } of ASSETS) {
+    const data = market.get(symbol);
+    const position = held.get(symbol) || { qty: 0, notional: 0 };
+    const targetNotional = (targets.get(symbol) || 0) * equity * brake;
+    const plan = planOrder({
+      currentQty: position.qty,
+      currentNotional: position.notional,
+      targetNotional,
+      price: data.mark,
+    });
+    if (!plan) continue;
+    const isClose = plan.exactClose && position.qty !== 0;
+    if (!isClose && Math.abs(plan.delta) < minDelta) continue;
+    const lastAt = state.lastOrderAt[symbol] || 0;
+    if (!isClose && !flattening && now - lastAt < COOLDOWN_MS && state.totalOrders > 0) {
+      continue;
+    }
+    if (state.totalOrders >= MAX_ORDERS_TOTAL) {
+      log("order cap reached; holding");
+      break;
+    }
+
+    state.counter += 1;
+    const clientOrderId = orderTag(COMMIT8, state.counter);
+    const order = {
+      client_order_id: clientOrderId,
+      symbol,
+      asset_class: "crypto",
+      side: plan.side,
+      type: "market",
+      time_in_force: "gtc",
+    };
+    if (plan.notional !== undefined) {
+      // One order may open/add at most 25% of equity; stay well under it.
+      order.notional = Math.min(plan.notional, equity * 0.2).toFixed(2);
+    } else {
+      order.qty = String(plan.qty);
+    }
+    if (DRY_RUN) {
+      log(`DRY ${JSON.stringify(order)} (held qty=${position.qty} notional=${position.notional.toFixed(2)})`);
+      state.counter -= 1;
+      continue;
+    }
+    saveState(state); // counter is durable before the order leaves
+    try {
+      const accepted = await venue("/v1/orders", order);
+      state.totalOrders += 1;
+      state.lastOrderAt[symbol] = Date.now();
+      saveState(state);
+      const o = accepted.order || {};
+      log(
+        `ORDER ${clientOrderId} ${order.side} ${symbol} ` +
+          `${order.notional ? `$${order.notional}` : `qty=${order.qty}`} ` +
+          `status=${o.status} filled_qty=${o.filled_qty} fees=${o.fees ?? "?"}`,
+      );
+    } catch (err) {
+      // A refused order is not a fill and not counted; the counter stays
+      // consumed so ids remain monotonic. Next cycle retries if still wanted.
+      log(`REFUSED ${clientOrderId} ${symbol}: ${err.message}`);
+      state.lastOrderAt[symbol] = Date.now() - COOLDOWN_MS + 10 * 60e3;
+      saveState(state);
+    }
+  }
+  saveState(state);
+  return true;
+}
+
+async function main() {
+  const state = loadState();
+  log(
+    `calmwater-perp-carry starting commit8=${COMMIT8} poll=${POLL_SEC}s ` +
+      `counter=${state.counter} orders=${state.totalOrders}${DRY_RUN ? " DRY_RUN" : ""}`,
+  );
+  let backoff = 0;
+  for (;;) {
+    try {
+      const keepGoing = await cycle(state);
+      backoff = 0;
+      if (!keepGoing || ONCE) return;
+    } catch (err) {
+      backoff = Math.min(backoff + 1, 6);
+      log(`cycle error (backoff ${backoff}): ${err.message}`);
+      if (ONCE) throw err;
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, (POLL_SEC + backoff * 60) * 1000),
+    );
+  }
+}
+
+main().catch((err) => {
+  console.error(`[${stamp()}] fatal: ${err.message}`);
+  process.exit(1);
+});

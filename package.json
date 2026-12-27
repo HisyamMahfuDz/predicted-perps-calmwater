@@ -1,0 +1,1 @@
+{"description":"Calmwater Perp Carry — gamma-10 sized BTC/ETH/SOL perp trend and funding carry bot for predicted.gg","license":"MIT","name":"predicted-perps-calmwater","private":true,"scripts":{"bind":"node bind.mjs","bot":"node bot.mjs","test":"node test.mjs"},"type":"module","version":"1.0.0"}
